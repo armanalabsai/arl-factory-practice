@@ -1,30 +1,21 @@
-"""Stage-1 scaffold. The same floor for every track: `toy`, `tablekeeper`,
-`pocketful`.
+"""Stage-1 shared counter: one in-memory integer guarded by a lock.
 
-A starting point, not an implementation. It does the three things the harness needs
-in order to talk to you at all -- bind `PORT`, answer `/health`, accept a fixture on
-`/_test/reset` -- plus signup and login, so the suite can get far enough to tell you
-something useful. Every other endpoint answers 501 `not_implemented`.
-
-Run the harness against it and you get a legible list of what is missing. That list
-is your backlog. Replace this file, or grow it; nothing here is precious, and no part
-of it is the answer.
+Endpoints:
+  GET  /health             -> 200 {"status":"ok"}
+  GET  /counter            -> 200 {"value": N}
+  POST /counter/increment  -> 200 {"value": N+1}   (request body is ignored)
+  POST /_test/reset        -> 204, empty body       (body: {"value": <int>})
 """
 from __future__ import annotations
 
-try:
-    from .passwords import hash_password, verify_password
-except ImportError:
-    from passwords import hash_password, verify_password
-
 import json
 import os
-import re
-import uuid
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-STATE: dict = {"fixture": {}, "users": {}, "by_email": {}, "tokens": {}}
+COUNTER = {"value": 0}
+LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -34,7 +25,6 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    # ---- plumbing you can keep ----
     def send_json(self, status: int, payload) -> None:
         """Send `payload` as JSON, or an empty body when it is None."""
         body = b"" if payload is None else json.dumps(payload).encode()
@@ -47,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def fail(self, status: int, code: str) -> None:
-        """Every 4xx and 5xx carries this shape. See the spec, §5."""
+        """Every 4xx and 5xx carries this shape."""
         self.send_json(status, {"error": {"code": code, "message": code}})
 
     def body(self) -> dict:
@@ -70,92 +60,47 @@ class Handler(BaseHTTPRequestHandler):
         """Route a POST request."""
         self.route("POST")
 
-    def do_PATCH(self):  # pylint: disable=invalid-name
-        """Route a PATCH request."""
-        self.route("PATCH")
-
     def route(self, method: str) -> None:
-        """Dispatch on method and path; anything unrouted answers 501."""
+        """Dispatch on method and path; anything unrouted answers 404."""
         path = urlparse(self.path).path.rstrip("/") or "/"
 
-        # --- the three the harness needs before anything else works ---
         if method == "GET" and path == "/health":
             return self.send_json(200, {"status": "ok"})
 
+        if method == "GET" and path == "/counter":
+            with LOCK:
+                value = COUNTER["value"]
+            return self.send_json(200, {"value": value})
+
+        if method == "POST" and path == "/counter/increment":
+            self.body()                      # drain the body; its content is ignored
+            with LOCK:
+                COUNTER["value"] += 1
+                value = COUNTER["value"]
+            return self.send_json(200, {"value": value})
+
         if method == "POST" and path == "/_test/reset":
             fixture = self.body()
-            if fixture is None:
+            value = fixture.get("value") if fixture is not None else None
+            if isinstance(value, bool) or not isinstance(value, int):
                 return self.fail(400, "malformed_request")
-            # Delete all state and load the fixture. Synchronous: when you return
-            # 204 the next request must see this fixture and nothing else.
-            STATE["fixture"] = {k: v for k, v in fixture.items() if k != "users"}
-            STATE["users"] = {}
-            STATE["by_email"] = {}
-            STATE["tokens"] = {}
-            for user in fixture.get("users", []):
-                user = {**user, "password": hash_password(user["password"])}
-                STATE["users"][user["id"]] = user
-                STATE["by_email"][user["email"].lower()] = user
+            with LOCK:                       # synchronous: the next read sees `value`
+                COUNTER["value"] = value
             return self.send_json(204, None)
 
-        # --- auth, so the suite can reach your endpoints at all ---
-        if method == "POST" and path == "/auth/signup":
-            return self.signup()
-        if method == "POST" and path == "/auth/login":
-            return self.login()
-
-        # --- everything else is yours to write ---
-        return self.fail(501, "not_implemented")
-
-    def signup(self):
-        """POST /auth/signup: create a user and return a token."""
-        data = self.body()
-        if data is None:
-            return self.fail(400, "malformed_request")
-        email, password = data.get("email"), data.get("password")
-        if not isinstance(email, str) or not isinstance(password, str):
-            return self.fail(400, "malformed_request")
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+", email) or len(password) < 8:
-            return self.fail(422, "validation_failed")
-        if email.lower() in STATE["by_email"]:
-            return self.fail(409, "email_taken")
-        user = {"id": f"u_{uuid.uuid4().hex[:8]}", "email": email,
-                "password": hash_password(password), "display_name": data.get("display_name")}
-        STATE["users"][user["id"]] = user
-        STATE["by_email"][email.lower()] = user
-        token = uuid.uuid4().hex
-        STATE["tokens"][token] = user["id"]
-        return self.send_json(201, {"user_id": user["id"],
-                                    "display_name": user["display_name"],
-                                    "token": token})
-
-    def login(self):
-        """POST /auth/login: check the password and return a new token."""
-        data = self.body()
-        if data is None:
-            return self.fail(400, "malformed_request")
-        user = STATE["by_email"].get(str(data.get("email", "")).lower())
-        if user is None or not verify_password(data.get("password"), user["password"]):
-            return self.fail(401, "unauthenticated")
-        token = uuid.uuid4().hex
-        STATE["tokens"][token] = user["id"]
-        return self.send_json(200, {"user_id": user["id"],
-                                    "display_name": user["display_name"],
-                                    "token": token})
+        return self.fail(404, "not_found")
 
 
 class Server(ThreadingHTTPServer):
     """A threaded server with a listen backlog deep enough for the harness."""
-    # The harness may have 50 requests in flight. The stdlib default of 5 drops
-    # connections well below that -- a real source of phantom stage-3 failures.
     request_queue_size = 256
     daemon_threads = True
 
 
 def main() -> None:
     """Serve on PORT (default 8080) until killed."""
-    port = int(os.environ.get("PORT", "8080"))     # the harness sets PORT
-    print(f"scaffold listening on 0.0.0.0:{port}", flush=True)
+    port = int(os.environ.get("PORT", "8080"))
+    print(f"counter listening on 0.0.0.0:{port}", flush=True)
     Server(("0.0.0.0", port), Handler).serve_forever()
 
 
